@@ -1,0 +1,8 @@
+.build/
+.swiftpm/
+.DS_Store
+xcuserdata/
+dist/
+*.app
+*.zip
+.env*
