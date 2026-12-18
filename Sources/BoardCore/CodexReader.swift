@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SQLite3
 
@@ -10,9 +11,15 @@ public enum CodexReader {
         let cwd: String
         let branch: String?
         let updated: Date
+        let attachments: [SessionPath]
     }
 
     public static func read(home: URL, limit: Int, now: Date) -> [Session] {
+        var index = CodexWorkspaceIndex()
+        return read(home: home, limit: limit, now: now, index: &index)
+    }
+
+    public static func read(home: URL, limit: Int, now: Date, index: inout CodexWorkspaceIndex) -> [Session] {
         guard limit > 0 else { return [] }
         var root = home.appendingPathComponent(".codex", isDirectory: true)
         if home.standardizedFileURL.path == NSHomeDirectory(),
@@ -25,15 +32,35 @@ public enum CodexReader {
                   guard file.hasPrefix("state_"), file.hasSuffix(".sqlite") else { return nil }
                   return Int(file.dropFirst(6).dropLast(7))
               }).max() else { return [] }
-        let index = root.appendingPathComponent("state_\(latest).sqlite")
+        let database = root.appendingPathComponent("state_\(latest).sqlite")
         let directory = root.appendingPathComponent("sessions").resolvingSymlinksInPath().path + "/"
         // Release the read transaction before doing filesystem work.
-        return rows(in: index, limit: limit).map { row in
-            let state = activity(for: row, inside: directory, now: now)
+        let threads = rows(in: database, limit: limit)
+        index.retain(Set(threads.map(\.id)))
+        return threads.map { row in
+            var state = State(status: .unknown, updated: row.updated)
+            var locations = row.attachments
+            if let handle = openLog(row.path, inside: directory) {
+                defer { try? handle.close() }
+                state = activity(for: row, handle: handle, now: now)
+                locations += index.paths(for: row.id, cwd: row.cwd, handle: handle)
+            }
             return Session(id: "codex:" + row.id, tool: "Codex", title: row.name, cwd: row.cwd,
                            updated: state.updated, status: state.status, started: state.started,
-                           branchHint: row.branch)
+                           branchHint: row.branch, locations: locations)
         }
+    }
+
+    private static func openLog(_ path: String, inside directory: String) -> FileHandle? {
+        guard path.hasPrefix("/"), !path.utf8.contains(0) else { return nil }
+        let file = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        guard file.path.hasPrefix(directory) else { return nil }
+        let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
+        return handle
     }
 
     private static func rows(in file: URL, limit: Int) -> [ThreadRow] {
@@ -73,6 +100,31 @@ public enum CodexReader {
         defer { sqlite3_finalize(query) }
         guard sqlite3_prepare_v2(db, sql, -1, &query, nil) == SQLITE_OK else { return [] }
         sqlite3_bind_int64(query, 1, Int64(limit))
+        // Older Codex schemas have no attachments. A failed prepare leaves the main query usable.
+        var attachments: OpaquePointer?
+        defer { sqlite3_finalize(attachments) }
+        let worktrees = """
+        SELECT payload FROM thread_attachments
+        WHERE thread_id = ? AND attachment_type = 'worktree' AND length(payload) <= 65536
+        ORDER BY created_at DESC
+        """
+        sqlite3_prepare_v2(db, worktrees, -1, &attachments, nil)
+        struct Attachment: Decodable { let hostId, root, workspaceRoot: String? }
+        func paths() -> [SessionPath] {
+            guard let attachments else { return [] }
+            sqlite3_reset(attachments)
+            sqlite3_bind_value(attachments, 1, sqlite3_column_value(query, 0))
+            var result: [SessionPath] = []
+            while sqlite3_step(attachments) == SQLITE_ROW {
+                guard let bytes = sqlite3_column_blob(attachments, 0) else { continue }
+                let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(attachments, 0)))
+                guard let item = try? JSONDecoder().decode(Attachment.self, from: data),
+                      item.hostId == nil || item.hostId == "local",
+                      let path = localPath(item.root ?? item.workspaceRoot) else { continue }
+                result.append(SessionPath(path: path, source: .worktree))
+            }
+            return result
+        }
         func text(_ index: Int32) -> String {
             guard let value = sqlite3_column_text(query, index) else { return "" }
             return String(cString: value)
@@ -85,7 +137,8 @@ public enum CodexReader {
             let branchName = text(4)
             results.append(ThreadRow(id: text(0), name: name, path: text(3), cwd: text(2),
                                      branch: branchName.isEmpty ? nil : branchName,
-                                     updated: Date(timeIntervalSince1970: sqlite3_column_double(query, 5))))
+                                     updated: Date(timeIntervalSince1970: sqlite3_column_double(query, 5)),
+                                     attachments: paths()))
         }
         return results
     }
@@ -115,14 +168,8 @@ public enum CodexReader {
         }
     }
 
-    private static func activity(for row: ThreadRow, inside directory: String, now: Date) -> State {
+    private static func activity(for row: ThreadRow, handle: FileHandle, now: Date) -> State {
         let unknown = State(status: .unknown, updated: row.updated)
-        guard row.path.hasPrefix("/") else { return unknown }
-        let file = URL(fileURLWithPath: row.path).resolvingSymlinksInPath()
-        guard file.path.hasPrefix(directory),
-              (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
-              let handle = try? FileHandle(forReadingFrom: file) else { return unknown }
-        defer { try? handle.close() }
         let bound = 64 * 1024
         guard let size = try? handle.seekToEnd() else { return unknown }
         let offset = size - min(size, UInt64(bound))

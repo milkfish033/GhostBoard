@@ -3,6 +3,8 @@ import Foundation
 
 public struct Workspace: Hashable, Sendable {
     public let root: String
+    /// Shared by linked worktrees, distinct even for unrelated repositories with the same name.
+    public let repositoryID: String
     public let repo: String?
     public let branch: String?
     public let environment: String?
@@ -15,8 +17,9 @@ public struct Workspace: Hashable, Sendable {
 
     public init(root: String, repo: String? = nil, branch: String? = nil, environment: String? = nil,
                 envSource: String? = nil, ports: [Int] = [], head: String? = nil, isWorktree: Bool = false,
-                childCandidate: Bool = false) {
+                childCandidate: Bool = false, repositoryID: String? = nil) {
         self.root = root
+        self.repositoryID = repositoryID ?? root
         self.repo = repo
         self.branch = branch
         self.environment = environment
@@ -26,6 +29,13 @@ public struct Workspace: Hashable, Sendable {
         self.isWorktree = isWorktree
         self.childCandidate = childCandidate
     }
+
+    func annotated(_ label: String?) -> Workspace {
+        guard let label else { return self }
+        return Workspace(root: root, repo: repo, branch: branch, environment: label,
+                         envSource: "本机标注 · environments.json", ports: ports, head: head,
+                         isWorktree: isWorktree, childCandidate: childCandidate, repositoryID: repositoryID)
+    }
 }
 
 public enum WorkspaceReader {
@@ -34,7 +44,18 @@ public enum WorkspaceReader {
         read(paths: paths, listeners: LocalTCP.listeners)
     }
 
-    static func read(paths: [String], listeners: (Set<String>) -> [String: Set<Int>]) -> [String: Workspace] {
+    static func read(sessions: [Session]) -> [String: Workspace] {
+        let starts = Set(sessions.map(\.cwd).filter { $0.hasPrefix("/") })
+        let locations = sessions.flatMap(\.locations)
+        let paths = starts.union(locations.map(\.path))
+        let changes = Set(locations.filter { $0.source == .change }.map(\.path))
+        return read(paths: Array(paths), sessionDirectories: starts, changedDirectories: changes,
+                    listeners: LocalTCP.listeners)
+    }
+
+    static func read(paths: [String], sessionDirectories: Set<String>? = nil,
+                     changedDirectories: Set<String> = [],
+                     listeners: (Set<String>) -> [String: Set<Int>]) -> [String: Workspace] {
         var result: [String: Workspace] = [:]
         var directories: [String: URL] = [:]
         var roots: [URL: URL] = [:]
@@ -42,16 +63,28 @@ public enum WorkspaceReader {
         var git: [URL: GitInfo] = [:]
         for path in Set(paths) {
             var directory: ObjCBool = false
-            guard path.hasPrefix("/"), !path.utf8.contains(0),
-                  FileManager.default.fileExists(atPath: path, isDirectory: &directory), directory.boolValue else {
+            guard path.hasPrefix("/"), !path.utf8.contains(0) else {
                 result[path] = Workspace(root: path)
                 continue
             }
             let cwd = URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath()
+            if !FileManager.default.fileExists(atPath: path, isDirectory: &directory) || !directory.boolValue {
+                // Deleting the last file can also remove its parent directory.
+                if changedDirectories.contains(path), let root = workRoot(cwd)?.resolvingSymlinksInPath() {
+                    directories[path] = root
+                    roots[root] = root
+                } else {
+                    result[path] = Workspace(root: path)
+                }
+                continue
+            }
             directories[path] = cwd
             if roots[cwd] == nil {
                 if let repository = workRoot(cwd) {
                     roots[cwd] = repository
+                } else if sessionDirectories?.contains(path) == false {
+                    // A command's scratch directory is neither a project nor a reason to scan children.
+                    continue
                 } else if let child = singleChildRepository(cwd) {
                     candidates.insert(cwd)
                     roots[cwd] = child
@@ -78,7 +111,7 @@ public enum WorkspaceReader {
             result[path] = Workspace(root: root.path, repo: info.name, branch: info.branch,
                                      environment: tag?.label, envSource: tag?.source,
                                      ports: ports[root]?.sorted() ?? [], head: info.head,
-                                     isWorktree: info.linked, childCandidate: candidate)
+                                     isWorktree: info.linked, childCandidate: candidate, repositoryID: info.repositoryID)
         }
         return result
     }
@@ -161,6 +194,7 @@ private func metadata(_ file: URL, maxBytes: Int = 65_536) -> String? {
 
 /// Inspect the files backend directly, without reading remote URLs, running Git or invoking hooks.
 private struct GitInfo {
+    var repositoryID: String?
     var name: String?
     var head: String?
     var branch: String?
@@ -183,6 +217,7 @@ private struct GitInfo {
             linked = true
             if common.lastPathComponent == ".git" { name = common.deletingLastPathComponent().lastPathComponent }
         }
+        repositoryID = common.resolvingSymlinksInPath().path
         guard let text = metadata(git.appendingPathComponent("HEAD")) else { return }
         guard text.hasPrefix("ref: refs/heads/") else {
             head = Self.shortHash(text)

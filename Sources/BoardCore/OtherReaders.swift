@@ -65,6 +65,19 @@ public enum OtherReaders {
         return String(first.prefix(48)) + (first.count > 48 ? "…" : "")
     }
 
+    private static func directory(_ path: String?) -> String? {
+        guard let path, path.hasPrefix("/"), !path.utf8.contains(0) else { return nil }
+        return path
+    }
+
+    // The first directory is the current cwd. Keep other explicit locations in recency order.
+    private static func additionalDirectories(_ paths: [String]) -> [SessionPath] {
+        var seen = Set<String>()
+        return paths.filter { seen.insert($0).inserted }.dropFirst().map {
+            SessionPath(path: $0, source: .directory)
+        }
+    }
+
     // File length can exceed 100 MB. Never open a pipe or follow a symlink.
     private static func windows(_ log: Log, includeHeader: Bool) -> [Data] {
         let fd = open(log.url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
@@ -99,7 +112,8 @@ public enum OtherReaders {
 
     private static func claudeSession(_ log: Log) -> Session? {
         let decoder = JSONDecoder()
-        var cwd = "", branch: String?, name: String?
+        var paths = [String](), branches = [String: String]()
+        var name: String?
         var status = Activity.unknown
         var hasTurn = false
         for chunk in windows(log, includeHeader: true) {
@@ -109,8 +123,13 @@ public enum OtherReaders {
                 guard let event = try? decoder.decode(ClaudeEvent.self, from: data),
                       event.isSidechain != true,
                       (event.sessionId?.lowercased() ?? log.id) == log.id else { continue }
-                if let path = event.relocatedCwd ?? event.cwd, path.hasPrefix("/") { cwd = path }
-                if let ref = event.gitBranch { branch = ref.isEmpty ? nil : String(ref.prefix(160)) }
+                // A relocation supersedes the old cwd on this event, not earlier events.
+                if let path = directory(event.relocatedCwd ?? event.cwd) {
+                    paths.append(path)
+                    if let ref = event.gitBranch, event.cwd == nil || event.cwd == path {
+                        branches[path] = ref.isEmpty ? nil : String(ref.prefix(160))
+                    }
+                }
                 name = event.customTitle ?? name ?? event.aiTitle
                 switch event.type {
                 case "user":
@@ -132,8 +151,10 @@ public enum OtherReaders {
             }
         }
         guard hasTurn else { return nil }
+        let cwd = paths.last ?? ""
         return Session(id: "claude:" + log.id, tool: "Claude Code", title: title(name, id: log.id),
-                       cwd: cwd, updated: log.modified, status: status, branchHint: branch)
+                       cwd: cwd, updated: log.modified, status: status, branchHint: branches[cwd],
+                       locations: additionalDirectories(paths.reversed()))
     }
 
     // Read only the header index, never Cursor's individual composer/bubble payloads.
@@ -193,19 +214,24 @@ public enum OtherReaders {
         }
     }
 
+    private struct CursorHeader {
+        let date: Date
+        let name: String?
+        let path: String?
+        let pending: Bool
+    }
+
     private static func cursorSessions(_ home: URL, limit: Int, now: Date) -> [Session] {
         let files = logs(home.appendingPathComponent(".cursor/projects"), cursor: true)
         let transcripts = Dictionary(files.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let root = home.appendingPathComponent("Library/Application Support/Cursor/User")
         // Without an index retain transcript IDs. Never guess a path by reversing the lossy project slug.
         let headers = cursorHeaders(root) ?? files.map { ["composerId": $0.id] }
-        var seen = Set<String>()
-        var result: [(row: Session, log: Log?)] = []
+        var records: [String: [CursorHeader]] = [:]
         for header in headers {
             guard let id = (header["composerId"] as? String)?.lowercased(), UUID(uuidString: id) != nil,
                   header["isArchived"] as? Bool != true, header["isDraft"] as? Bool != true,
-                  header["isBestOfNSubcomposer"] as? Bool != true, header["subagentInfo"] == nil,
-                  seen.insert(id).inserted else { continue }
+                  header["isBestOfNSubcomposer"] as? Bool != true, header["subagentInfo"] == nil else { continue }
             let file = transcripts[id]
             let name = header["name"] as? String
             let millis = header["lastUpdatedAt"] as? Double ?? header["createdAt"] as? Double
@@ -217,20 +243,33 @@ public enum OtherReaders {
                   file != nil || name?.isEmpty == false else { continue }
             let ws = header["workspaceIdentifier"] as? [String: Any]
             let uri = ws?["uri"] as? [String: Any]
-            let path = (uri?["scheme"] as? String == "file"
-                ? uri?["fsPath"] as? String ?? uri?["path"] as? String : header["localWorkspace"] as? String) ?? ""
-            let updated = max(date, file?.modified ?? date)
-            let pending = header["hasBlockingPendingActions"] as? Bool == true
-                && (0..<86400).contains(now.timeIntervalSince(updated))
-            let item = Session(id: "cursor:" + id, tool: "Cursor", title: title(name, id: id),
-                               cwd: path.hasPrefix("/") ? path : "",
-                               updated: updated, status: pending ? .waiting : .unknown)
+            let path = uri?["scheme"] as? String == "file"
+                ? uri?["fsPath"] as? String ?? uri?["path"] as? String : header["localWorkspace"] as? String
+            records[id, default: []].append(CursorHeader(date: date, name: name, path: directory(path),
+                pending: header["hasBlockingPendingActions"] as? Bool == true))
+        }
+        // A composer may appear in more than one workspace index. Count it only once.
+        var result: [(row: Session, log: Log?)] = []
+        for (id, group) in records {
+            let newestFirst = group.sorted {
+                $0.date == $1.date ? ($0.path ?? "") < ($1.path ?? "") : $0.date > $1.date
+            }
+            guard let latest = newestFirst.first else { continue }
+            let file = transcripts[id]
+            let paths = newestFirst.compactMap(\.path)
+            let updated = max(latest.date, file?.modified ?? latest.date)
+            let pending = latest.pending && (0..<86400).contains(now.timeIntervalSince(updated))
+            let item = Session(id: "cursor:" + id, tool: "Cursor", title: title(latest.name, id: id),
+                               cwd: paths.first ?? "", updated: updated, status: pending ? .waiting : .unknown,
+                               locations: additionalDirectories(paths))
             result.append((item, file))
         }
-        return result.sorted { $0.row.updated > $1.row.updated }.prefix(limit).map { row, log in
+        return result.sorted {
+            $0.row.updated == $1.row.updated ? $0.row.id < $1.row.id : $0.row.updated > $1.row.updated
+        }.prefix(limit).map { row, log in
             let status = row.status == .waiting ? row.status : cursorStatus(log)
             return Session(id: row.id, tool: row.tool, title: row.title, cwd: row.cwd, updated: row.updated,
-                           status: status)
+                           status: status, locations: row.locations)
         }
     }
 }
