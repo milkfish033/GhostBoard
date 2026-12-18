@@ -79,8 +79,28 @@ struct WorkspaceTests {
             #expect(linked.head == "01234567")
             #expect(linked.ports == [8080])
             #expect(views[root]?.branch == "main")
+            #expect(views[root]?.repositoryID == linked.repositoryID)
             #expect(views[root]?.head == nil)
             #expect(views[root]?.ports == [8000])
+        }
+    }
+
+    @Test func deletedDirectoriesResolveToGitAndPatchPathsPreserveServiceEnvironment() throws {
+        try fixture { base in
+            try write(base, "store/.git/HEAD", "ref: refs/heads/main")
+            try write(base, "store/.env", "APP_ENV=prod")
+            try write(base, "store/web/.env.local", "APP_ENV=test")
+            try write(base, "api/.git/HEAD", "ref: refs/heads/release")
+            let now = Date()
+            let cwd = base.appendingPathComponent("store/web").path
+            let missing = base.appendingPathComponent("api/gone").path
+            let session = Session(id: "1", tool: "Codex", title: "test", cwd: cwd, updated: now, status: .done,
+                                  locations: [.init(path: missing, source: .change),
+                                              .init(path: cwd + "/src", source: .change)])
+            let row = try #require(Board(sessions: [session], timestamp: now).entries.first)
+            #expect(row.locations.map(\.name) == ["api", "store"])
+            #expect(row.locations.map(\.branch) == ["release", "main"])
+            #expect(row.locations.last?.workspace.environment == "test")
         }
     }
 

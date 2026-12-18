@@ -55,11 +55,36 @@ struct OtherReaderTests {
             let item = sessions[0]
             #expect(item.id == "claude:" + id)
             #expect(item.title == "Review layout")
-            #expect(item.branchHint == "trunk")
+            #expect(item.branchHint == nil)
             #expect(item.cwd == "/work/b")
+            #expect(item.locations == [SessionPath(path: "/work/a", source: .directory)])
             #expect(item.status == .done)
             #expect(try String(contentsOf: file, encoding: .utf8) == input)
             #expect(OtherReaders.read(home: home, limit: 0, now: now).isEmpty)
+        }
+    }
+
+    @Test func claudeDirectoriesStayScopedToTheSessionAndBranch() throws {
+        try temporaryHome { home in
+            let file = home.appendingPathComponent(".claude/projects/a/\(id).jsonl")
+            let start = """
+            {"type":"user","cwd":"/work/api","gitBranch":"backend"}
+            {"type":"assistant","cwd":"/work/web","gitBranch":"frontend"}
+            """
+            let end = """
+            {"type":"relocated","cwd":"/work/stale","relocatedCwd":"/work/lib","gitBranch":"stale"}
+            {"type":"user","cwd":"/work/web"}
+            {"type":"user","cwd":"/work/child","isSidechain":true}
+            {"type":"user","cwd":"/work/unrelated","sessionId":"\(UUID())"}
+            {"type":"user","cwd":"relative"}
+            {"type":"assistant","cwd":"/work/api","message":{"stop_reason":"end_turn"}}
+            """
+            try write(start + "\n" + String(repeating: "x", count: 95000) + "\n" + end, to: file)
+            let item = try #require(OtherReaders.read(home: home, limit: 1, now: now).first)
+            #expect(item.cwd == "/work/api")
+            #expect(item.branchHint == "backend")
+            #expect(item.locations.map(\.path) == ["/work/web", "/work/lib"])
+            #expect(item.status == .done)
         }
     }
 
@@ -155,6 +180,26 @@ struct OtherReaderTests {
             let before = try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted()
             #expect(OtherReaders.read(home: home, limit: 5, now: now).first?.id == entry.id)
             #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted() == before)
+        }
+    }
+
+    @Test func cursorMergesLocalWorkspacesForTheSameComposer() throws {
+        try temporaryHome { home in
+            let storage = home.appendingPathComponent("Library/Application Support/Cursor/User/workspaceStorage")
+            for (index, folder) in ["web", "api", "web", "lib"].enumerated() {
+                let dir = storage.appendingPathComponent(String(index))
+                let json = """
+                {"allComposers":[{"composerId":"\(id)","name":"Review \(folder)",
+                 "lastUpdatedAt":\(1_899_999_996_000 + index * 1000)}]}
+                """
+                try createIndex(at: dir.appendingPathComponent("state.vscdb"), key: "composer.composerData", json: json)
+                try write(#"{"folder":"file:///work/\#(folder)"}"#, to: dir.appendingPathComponent("workspace.json"))
+            }
+            let sessions = OtherReaders.read(home: home, limit: 10, now: now)
+            try #require(sessions.count == 1)
+            #expect(sessions[0].title == "Review lib")
+            #expect(sessions[0].cwd == "/work/lib")
+            #expect(sessions[0].locations.map(\.path) == ["/work/web", "/work/api"])
         }
     }
 }

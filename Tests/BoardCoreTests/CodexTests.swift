@@ -98,4 +98,84 @@ struct CodexTests {
         #expect(CodexReader.read(home: home, limit: 1, now: now).isEmpty)
         #expect(!FileManager.default.fileExists(atPath: home.path))
     }
+
+    @Test func attachmentAndExecutionEvidenceAreScopedToTheThread() throws {
+        try fixture(wal: true) { home, db in
+            try sql("""
+                CREATE TABLE thread_attachments(thread_id TEXT, attachment_type TEXT, payload TEXT, created_at INT);
+                INSERT INTO thread_attachments VALUES
+                ('a','worktree','{"hostId":"local","root":"/linked/api"}', 1),
+                ('a','worktree','{"hostId":"remote","root":"/wrong/remote"}', 2),
+                ('a','browser_preview','{"root":"/wrong/browser"}', 3),
+                ('b','worktree','{"workspaceRoot":"/different"}', 4);
+                INSERT INTO threads(id) VALUES ('b');
+                """, db)
+            let events = [
+                #"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","cwd":"file:///work/web%20app","status":"completed","exit_code":0}}}"#,
+                #"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","cwd":"/api","status":"failed","exit_code":1}}}"#,
+                #"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","cwd":"/wrong/cancelled","status":"declined"}}}"#,
+                #"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","cwd":"file://foreign/work","status":"completed"}}}"#,
+                #"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","status":"failed","changes":{"/wrong/failure/file":{}}}}}"#,
+                #"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"FileChange","status":"completed","changes":{"/api/src/file":{"type":"update","move_path":"/lib/file"}}}}}"#,
+                #"{"type":"response_item","payload":{"type":"item_completed","item":{"type":"CommandExecution","cwd":"/wrong/echo","status":"completed"}}}"#,
+                String(repeating: "x", count: 2_200_000),
+                #"{"type":"event_msg","payload":{"type":"task_complete"}}"#
+            ]
+            try add("a", events.joined(separator: "\n"), home, db)
+            let items = CodexReader.read(home: home, limit: 10, now: now)
+            let a = try #require(items.first { $0.id == "codex:a" })
+            #expect(a.status == .done)
+            #expect(a.locations == [
+                SessionPath(path: "/linked/api", source: .worktree),
+                SessionPath(path: "/api/src", source: .change), SessionPath(path: "/lib", source: .change),
+                SessionPath(path: "/api", source: .command), SessionPath(path: "/work/web app", source: .command)
+            ])
+            #expect(items.first { $0.id == "codex:b" }?.locations == [SessionPath(path: "/different", source: .worktree)])
+        }
+    }
+
+    @Test func literalCommandTargetsAreNotInferredFromOutputOrArbitraryText() throws {
+        try fixture { home, db in
+            let lines = [
+                #"{"type":"event_msg","payload":{"type":"exec_command_end","cwd":"/start","command":["/bin/zsh","-lc","git -C '/work/web app' status"],"exit_code":0}}"#,
+                #"{"type":"event_msg","payload":{"type":"exec_command_end","cwd":"/start","command":["git","-C","/api","diff"],"exit_code":0}}"#,
+                #"{"type":"event_msg","payload":{"type":"exec_command_end","cwd":"/start","command":["/bin/bash","-c","cd rules && pwd"],"exit_code":0}}"#,
+                #"{"type":"event_msg","payload":{"type":"exec_command_end","cwd":"/start","command":["/bin/zsh","-lc","echo 'cd /wrong'"],"aggregated_output":"git -C /wrong status","exit_code":0}}"#,
+                #"{"type":"event_msg","payload":{"type":"exec_command_end","cwd":"/start","command":["/bin/zsh","-lc","cd $TARGET && pwd"],"exit_code":0}}"#,
+                #"{"type":"event_msg","payload":{"type":"patch_apply_end","success":true,"changes":{"tests/test.swift":{"type":"add"}}}}"#
+            ]
+            try add("a", lines.joined(separator: "\n"), home, db)
+            let entry = try #require(CodexReader.read(home: home, limit: 1, now: now).first)
+            #expect(entry.locations.map(\.path) == ["/tmp/fixture/tests", "/start", "/start/rules", "/api", "/work/web app"])
+        }
+    }
+
+    @Test func incrementalReadHandlesSplitEventsTruncationAndReplacement() throws {
+        try fixture { home, db in
+            let line = #"{"type":"event_msg","payload":{"type":"exec_command_end","cwd":"/one","exit_code":0}}"#
+            let two = line.replacingOccurrences(of: "/one", with: "/two")
+            let prefix = String(repeating: " ", count: 256 * 1024 - 30) + "\n"
+            try add("a", prefix + line + "\n" + two.dropLast(5), home, db)
+            let file = home.appendingPathComponent(".codex/sessions/a.jsonl")
+            var index = CodexWorkspaceIndex()
+            func paths() -> [String] {
+                CodexReader.read(home: home, limit: 1, now: now, index: &index).first?.locations.map(\.path) ?? []
+            }
+            #expect(paths() == ["/one"])
+            let handle = try FileHandle(forWritingTo: file)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data(two.suffix(5).utf8))
+            #expect(paths() == ["/two", "/one"])
+            #expect(paths() == ["/two", "/one"])
+            try handle.truncate(atOffset: 0)
+            try handle.write(contentsOf: Data(line.utf8))
+            #expect(paths() == ["/one"])
+            try handle.truncate(atOffset: 0)
+            try handle.write(contentsOf: Data((two + "\n" + two).utf8))
+            #expect(paths() == ["/two"])
+            try Data(line.utf8).write(to: file, options: .atomic)
+            #expect(paths() == ["/one"])
+        }
+    }
 }
