@@ -4,28 +4,14 @@ import BoardCore
 /// This actor owns all I/O. A refresh never overlaps another one.
 actor Feed {
     private let home = FileManager.default.homeDirectoryForCurrentUser
+    private var codexIndex = CodexWorkspaceIndex()
     static let shared = Feed()
 
     func sample() -> Board {
         let now = Date()
-        let sessions = CodexReader.read(home: home, limit: 60, now: now)
+        let sessions = CodexReader.read(home: home, limit: 60, now: now, index: &codexIndex)
             + OtherReaders.read(home: home, limit: 60, now: now)
-        let paths = Set(sessions.map(\.cwd).filter { $0.hasPrefix("/") })
-        let contexts = WorkspaceReader.read(paths: Array(paths))
-        let labels = annotations()
-        var seen = Set<String>()
-        let rows = sessions.filter { seen.insert($0.id).inserted }.map { item in
-            let context = contexts[item.cwd] ?? Workspace(root: item.cwd)
-            guard let label = labels[item.id] ?? labels[item.cwd] ?? labels[context.root] else {
-                return Entry(session: item, workspace: context)
-            }
-            let annotated = Workspace(root: context.root, repo: context.repo, branch: context.branch,
-                                      environment: label, envSource: "本机标注 · environments.json",
-                                      ports: context.ports, head: context.head, isWorktree: context.isWorktree,
-                                      childCandidate: context.childCandidate)
-            return Entry(session: item, workspace: annotated)
-        }
-        return Board(entries: rows, timestamp: now)
+        return Board(sessions: sessions, labels: annotations(), timestamp: now)
     }
 
     private func annotations() -> [String: String] {

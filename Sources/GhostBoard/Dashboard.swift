@@ -166,11 +166,7 @@ struct Dashboard: View {
 
     @ViewBuilder private func list(_ ink: Ink, compact: Bool) -> some View {
         let rows = items
-        let groups = Dictionary(grouping: rows.filter { !$0.workspace.root.isEmpty }, by: \.workspace.root)
-        let roots = groups.keys.sorted {
-            (groups[$0]?.map(\.session.updated).max() ?? .distantPast) >
-            (groups[$1]?.map(\.session.updated).max() ?? .distantPast)
-        }
+        let groups = tab == .resources ? Board.resources(for: rows, matching: query) : []
         if search {
             HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(ink.dim)
@@ -186,29 +182,28 @@ struct Dashboard: View {
         } else if tab != .sessions {
             HStack(alignment: .firstTextBaseline, spacing: 9) {
                 Text(tab.title).font(.system(size: 22, weight: .bold))
-                Text(String(format: "%02d", tab == .resources ? roots.count : rows.count))
+                Text(String(format: "%02d", tab == .resources ? groups.count : rows.count))
                     .font(.system(size: 16, weight: .medium, design: .monospaced)).foregroundStyle(ink.dim)
                 Spacer()
             }.frame(height: 55)
         }
         if tab == .resources {
             divider(ink)
-            if roots.isEmpty { empty(ink) }
+            if groups.isEmpty { empty(ink) }
             else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(roots, id: \.self) { root in
-                            if let group = groups[root], let first = group.first {
-                                ResourceRow(row: first, group: group, ink: ink) { selected = $0 }
-                                divider(ink)
-                            }
+                        ForEach(groups, id: \.id) { group in
+                            ResourceRow(group: group, ink: ink) { selected = $0 }
+                            divider(ink)
                         }
                     }
                 }
             }
         } else {
             if !compact {
-                TableHead(ink: ink, history: tab == .history)
+                TableHead(ink: ink, history: tab == .history,
+                          showsEvidence: rows.contains { $0.locations.count > 1 && $0.repositories.count > 1 })
                 divider(ink)
             } else if search || tab == .history { divider(ink) }
             if rows.isEmpty { empty(ink) }

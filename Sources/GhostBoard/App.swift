@@ -11,10 +11,11 @@ struct Launcher {
             for tool in ["Codex", "Claude Code", "Cursor"] {
                 let rows = board.entries.filter { $0.session.tool == tool }
                 let current = rows.filter(\.active).count
-                let repos = rows.filter { $0.workspace.repo != nil }.count
-                print("\(tool): \(rows.count) sessions, \(current) active/waiting, \(repos) Git workspaces")
+                let repos = rows.filter { $0.repositories.count > 1 }.count
+                let roots = Set(rows.flatMap(\.locations).filter { $0.workspace.repo != nil }.map(\.id))
+                print("\(tool): \(rows.count) sessions, \(current) active/waiting, \(roots.count) Git workspaces, \(repos) multi-repo sessions")
             }
-            let contexts = Set(board.entries.map(\.workspace))
+            let contexts = Set(board.entries.flatMap(\.locations).map(\.workspace))
             print("\(contexts.filter { $0.environment != nil }.count) environment labels, \(contexts.filter { !$0.ports.isEmpty }.count) workspaces with listeners")
             return
         }
